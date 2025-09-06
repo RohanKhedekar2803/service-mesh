@@ -1,0 +1,164 @@
+Istio Installation and mTLS Demo Notes
+1️⃣ Istio Installation
+
+Download Istio
+
+Choose the version for your host OS (Windows or Linux).
+
+Install Istio on the current Kubernetes context:
+
+istioctl.exe install --set profile=demo -y
+------------------------------------------
+
+What happens on installation:
+
+Namespace created: istio-system (All Istio pods and control plane components reside here)
+
+Control plane deployed: Istiod
+
+Handles sidecar injection via dynamic admission controller, certificate management, and config propagation
+
+Gateways and CRDs deployed
+------------------------------------------
+
+2️⃣ Istio CRDs (Cluster-wide)
+
+Stored in etcd for cluster-wide access.
+
+CRD	Purpose
+PeerAuthentication	mTLS policies
+VirtualService	Traffic routing
+DestinationRule	Routing / load balancing rules
+Gateway	Ingress / Egress gateways
+------------------------------------------
+
+3️⃣ Testing Without mTLS
+
+Applied curl and httpbin.yaml in namespaces: foo, bar, legacy.
+using 
+kubectl create ns foo
+kubectl create ns bar
+kubectl create ns legacy
+kubectl apply -n foo -f curl.yml
+kubectl apply -n foo -f httpbin.yml
+kubectl apply -n bar -f curl.yml
+kubectl apply -n bar -f httpbin.yml
+kubectl apply -n legacy -f curl.yml
+
+Test command:
+
+for from in "foo" "bar" "legacy"; do
+  for to in "foo" "bar"; do
+    kubectl exec "$(kubectl get pod -l app=curl -n ${from} -o jsonpath={.items..metadata.name})" \
+      -c curl -n ${from} -- curl http://httpbin.${to}:8000/ip -s -o /dev/null \
+      -w "curl.${from} to httpbin.${to}: %{http_code}\n"
+  done
+done
+
+
+Results (all connections succeed):
+
+curl.foo to httpbin.foo: 200
+curl.foo to httpbin.bar: 200
+curl.bar to httpbin.foo: 200
+curl.bar to httpbin.bar: 200
+curl.legacy to httpbin.foo: 200
+curl.legacy to httpbin.bar: 200
+------------------------------------------
+
+4️⃣ Enabling mTLS for a Namespace
+
+Apply servicemesh.yml to namespace foo:
+
+kubectl label namespace foo istio-injection=enabled
+kubectl apply -n foo -f servicemesh.yml
+
+
+Restart pods in foo to get Envoy sidecars injected.
+
+Testing connectivity after STRICT mTLS enabled:
+
+curl.foo to httpbin.foo: 200
+curl.foo to httpbin.bar: 200
+curl.bar to httpbin.foo: 000
+command terminated with exit code 56
+curl.bar to httpbin.bar: 200
+curl.legacy to httpbin.foo: 000
+command terminated with exit code 56
+curl.legacy to httpbin.bar: 200
+
+
+Explanation:
+
+Namespace foo has mTLS in STRICT mode.
+
+Pods without certificates cannot communicate with pods in foo.
+------------------------------------------
+
+5️⃣ Istio Sidecar Injection (Short Notes)
+
+Istiod must be installed in istio-system (control plane, certs, sidecar templates).
+
+Enable injection by labeling a namespace:
+
+kubectl label namespace <name> istio-injection=enabled
+
+
+Effect:
+
+New pods in the namespace get Envoy sidecar automatically.
+
+Existing pods are unaffected → redeploy or manually inject.
+
+Note:
+
+Istiod itself is not injected.
+
+Label only controls sidecar injection for that namespace.
+------------------------------------------
+
+6️⃣ Enabling mTLS for Entire Cluster
+
+Apply the same PeerAuthentication file in istio-system to enable mTLS cluster-wide.
+
+7️⃣ Istio mTLS Modes
+Mode	Description	Effect on Traffic
+STRICT	Enforces mutual TLS between all pods in the namespace or mesh.	Only TLS traffic with valid certificates is allowed. Non-TLS traffic is rejected.
+PERMISSIVE	Allows both TLS and plain-text traffic.	Pods can communicate using TLS or plain text. Istiod will accept both.
+DISABLE	Disables mTLS entirely for the namespace or mesh.	Traffic is plain-text only. No TLS enforced.
+8️⃣ Sidecar Injection Flow Diagram
++---------------------+
+|   Istio Control     |
+|     Plane (Istiod)  |
+|  - Runs in istio-   |
+|    system namespace |
+|  - Manages certs,   |
+|    sidecar template |
++----------+----------+
+           |
+           | Provides sidecar injection template
+           v
++---------------------+
+| Kubernetes API      |
+|  Server / Webhook   |
+|  (MutatingAdmission)|
++----------+----------+
+           |
+           | Intercepts pod creation in namespace
+           v
++---------------------+
+| Namespace: foo      |
+| Label: istio-injection=enabled |
++----------+----------+
+           |
+           | New Pod created
+           v
++---------------------+
+| Pod Spec            |
+| +-----------------+ |
+| | App Container   | |
+| +-----------------+ |
+| | Envoy Sidecar   | |
+| | (istio-proxy)   | |
+| +-----------------+ |
++---------------------+
